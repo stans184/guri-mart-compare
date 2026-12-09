@@ -1,0 +1,41 @@
+# ---- 시크릿: 절대 커밋 금지 ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ---- 로컬 데이터베이스 (가격 캐시·API 호출 기록) ----
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-*
+data/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ---- Node / 빌드 산출물 ----
+node_modules/
+dist/
+*.tsbuildinfo
+
+# ---- 로그 ----
+*.log
+logs/
+npm-debug.log*
+
+# ---- OS / IDE ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,132 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-paper font-sans text-ink antialiased;
+    /* 영수증 종이 질감: 미세한 노이즈 + 아주 옅은 가로 줄 */
+    background-image:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.1 0 0 0 0 0.09 0 0 0 0 0.07 0 0 0 0.06 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),
+      repeating-linear-gradient(0deg, transparent 0 31px, rgba(27, 26, 23, 0.025) 31px 32px);
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* iOS Safari는 16px 미만 입력창에 포커스하면 화면을 확대한다 */
+  input,
+  select,
+  textarea {
+    font-size: max(16px, 1em);
+  }
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+  }
+  ::selection {
+    @apply bg-tag text-ink;
+  }
+}
+
+/* iOS 노치·다이나믹 아일랜드·홈 바 여백 (viewport-fit=cover와 함께 동작) */
+@layer utilities {
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .safe-x {
+    padding-left: max(env(safe-area-inset-left), 0px);
+    padding-right: max(env(safe-area-inset-right), 0px);
+  }
+}
+
+@layer components {
+  /* 영수증 절취선 */
+  /* 영수증 톱니 가장자리: 배경색(currentColor) 반원이 가장자리를 물어뜯은 모양 */
+  .perforation {
+    background-image: radial-gradient(circle at 6px 100%, currentColor 4.5px, transparent 5px);
+    background-size: 12px 6px;
+    background-repeat: repeat-x;
+    height: 6px;
+  }
+  .dashed-rule {
+    background-image: linear-gradient(to right, currentColor 50%, transparent 0);
+    background-size: 8px 1px;
+    background-repeat: repeat-x;
+    height: 1px;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md border-2 border-ink px-3 py-2 text-sm font-semibold transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply btn bg-tag text-ink shadow-tag-sm hover:-translate-x-px hover:-translate-y-px hover:shadow-tag active:translate-x-0 active:translate-y-0 active:shadow-none;
+  }
+  .btn-ghost {
+    @apply btn border-paper/30 bg-transparent text-paper hover:border-tag hover:text-tag;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-5;
+  }
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(27, 26, 23, 0.25) transparent;
+  }
+}
+
+/* react-markdown 결과 스타일 */
+.md {
+  @apply text-[13.5px] leading-relaxed text-ink;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  @apply mb-1.5 mt-4 font-semibold first:mt-0;
+}
+.md h3 {
+  @apply text-[14px];
+}
+.md p {
+  @apply my-1.5;
+}
+.md ul {
+  @apply my-1.5 list-disc space-y-1 pl-5;
+}
+.md ol {
+  @apply my-1.5 list-decimal space-y-1 pl-5;
+}
+.md a {
+  @apply break-all text-store-lotte underline decoration-dotted underline-offset-2 hover:decoration-solid;
+}
+.md strong {
+  @apply font-semibold;
+}
+.md table {
+  @apply my-2 w-full border-collapse text-[12.5px];
+}
+.md th,
+.md td {
+  @apply border border-paper-edge px-2 py-1 text-left align-top;
+}
+.md th {
+  @apply bg-paper-deep;
+}
+.md code {
+  @apply rounded bg-paper-deep px-1 font-mono text-[12px];
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

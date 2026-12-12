@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from agents_core.context import AgentRunContext
 from agents_core.run_logger import LoggingHooks, RunLogger, Source, record_hosted_tool_activity
-from agents_core.price_pipeline import PriceFindings, complete_price_run
+from agents_core.price_pipeline import PriceFindings, complete_price_run, unit_base_label
 from agents_core.sub_agents import (
     build_price_agent,
     build_review_agent,
@@ -337,6 +337,12 @@ class SessionState:
     logger: RunLogger | None = None
     turns: int = 0
     touched_at: float = field(default_factory=time.monotonic)
+    # 마지막 실행의 결과. 모바일 브라우저가 백그라운드로 가며 응답 연결이 끊겨도
+    # GET /api/chat/{id}/result로 다시 받아 갈 수 있게 보관한다.
+    last_message: str | None = None
+    last_result: dict | None = None
+    last_error: str | None = None
+    last_error_status: int | None = None
 
 
 class SessionStore:
@@ -383,6 +389,8 @@ async def chat(session_id: str, message: str, model: str | Model | None = None) 
     state = SESSIONS.acquire(session_id)
     logger = RunLogger()
     state.logger = logger
+    state.last_message = message
+    state.last_result = state.last_error = state.last_error_status = None
     started = time.monotonic()
     try:
         try:
@@ -398,6 +406,7 @@ async def chat(session_id: str, message: str, model: str | Model | None = None) 
         state.turns += 1
         payload = build_chat_payload(session_id, run, logger)
         payload["elapsed_seconds"] = round(time.monotonic() - started, 1)
+        state.last_result = payload
         return payload
     except Exception as exc:
         logger.log("Orchestrator", "error", "실행 실패", type(exc).__name__)
@@ -432,33 +441,68 @@ def _find_candidate(findings: PriceFindings | None, store: str, name: str | None
     return same_store[0] if len(same_store) == 1 else None
 
 
+def _clear_numbers(row: ComparisonRow) -> None:
+    row.price = row.shipping_fee = row.total_price = None
+    row.unit_price_label = None
+
+
+def _fill_from_candidate(row: ComparisonRow, c: Any) -> None:
+    row.product_name = c.product_name
+    row.price, row.shipping_fee, row.total_price = c.price, c.shipping_fee, c.total_price
+    row.unit_price_label = c.unit_price_label
+    row.maker = c.maker or row.maker
+    row.source_url = c.source_url or row.source_url
+    row.data_origin = c.data_origin
+    row.source_type = c.source_type
+    row.availability = "취급"
+
+
 def _apply_findings(report: AdvisorReport, findings: PriceFindings | None) -> None:
-    """리포트의 가격 숫자를 Python이 확정한 PriceFindings 값으로 덮어쓴다 (LLM 전사 오류 방지)."""
+    """리포트의 가격 숫자를 Python이 확정한 PriceFindings 값으로 덮어쓴다 (LLM 전사 오류 방지).
+
+    LLM이 적은 숫자는 어떤 경우에도 그대로 내보내지 않는다. 후보와 맞출 수 없는 행은
+    같은 구매처의 다른 후보로 바꾸거나, 후보가 없으면 숫자를 비운다.
+    """
     for row in report.comparison:
         row.store = normalize_store(row.store)
     report.top_pick.store = normalize_store(report.top_pick.store)
+    tp = report.top_pick
     if findings is None:
+        # 가격 결과를 확정하지 못했으면 LLM이 적은 숫자는 모두 버린다
+        for row in report.comparison:
+            _clear_numbers(row)
+        tp.total_price, tp.unit_price_label = None, None
         return
+
     covered: set[tuple[str, str]] = set()
+    unmatched: list[ComparisonRow] = []
+    # 1차: 상품명이 후보와 (부분) 일치하는 행
     for row in report.comparison:
         c = _find_candidate(findings, row.store, row.product_name)
-        if c is None:
-            if not any(x.store == row.store for x in findings.candidates):
-                # 가격 결과에 없는 구매처의 숫자는 신뢰하지 않는다
-                row.price = row.shipping_fee = row.total_price = None
-                row.unit_price_label = None
-                row.availability = next((u.reason for u in findings.unavailable_stores
-                                         if u.store == row.store), NOT_CARRIED)
+        if c is None or (c.store, c.product_name) in covered:
+            unmatched.append(row)
             continue
         covered.add((c.store, c.product_name))
-        row.product_name = c.product_name
-        row.price, row.shipping_fee, row.total_price = c.price, c.shipping_fee, c.total_price
-        row.unit_price_label = c.unit_price_label
-        row.maker = c.maker or row.maker
-        row.source_url = c.source_url or row.source_url
-        row.data_origin = c.data_origin
-        row.source_type = c.source_type
-        row.availability = "취급"
+        _fill_from_candidate(row, c)
+    # 2차: 맞출 수 없는 행 → 같은 구매처의 남은 후보(단가 순)로 교체, 없으면 숫자 비우기/행 제거
+    drop: list[int] = []
+    for row in unmatched:
+        store_cands = [x for x in findings.candidates if x.store == row.store]
+        if not store_cands:
+            # 가격 결과에 없는 구매처의 숫자는 신뢰하지 않는다
+            _clear_numbers(row)
+            row.availability = next((u.reason for u in findings.unavailable_stores
+                                     if u.store == row.store), NOT_CARRIED)
+            continue
+        c = next((x for x in store_cands if (x.store, x.product_name) not in covered), None)
+        if c is None:
+            drop.append(id(row))  # 이 구매처 후보는 이미 다른 행이 모두 차지함 (중복 행)
+            continue
+        covered.add((c.store, c.product_name))
+        _fill_from_candidate(row, c)
+    if drop:
+        report.comparison = [r for r in report.comparison if id(r) not in drop]
+
     # 오케스트레이터가 빠뜨린 후보를 추가
     for c in findings.candidates:
         if (c.store, c.product_name) not in covered and not any(r.store == c.store for r in report.comparison):
@@ -468,10 +512,17 @@ def _apply_findings(report: AdvisorReport, findings: PriceFindings | None) -> No
                 pros="정보 부족", cons="정보 부족", availability="취급", data_origin=c.data_origin,
                 source_type=c.source_type, source_url=c.source_url,
             ))
-    tp = report.top_pick
+
+    # 추천 1순위도 확정된 후보 값으로. 맞출 수 없으면 같은 구매처의 (유일한) 비교 행을 따르고, 그것도 없으면 숫자를 비운다.
     c = _find_candidate(findings, tp.store, tp.product_name)
+    if c is None:
+        same_store = [r for r in report.comparison if r.store == tp.store and r.price is not None]
+        if len(same_store) == 1:
+            c = _find_candidate(findings, tp.store, same_store[0].product_name)
     if c is not None:
         tp.product_name, tp.total_price, tp.unit_price_label = c.product_name, c.total_price, c.unit_price_label
+    else:
+        tp.total_price, tp.unit_price_label = None, None
 
 
 def _comparison_rows(report: AdvisorReport, findings: PriceFindings | None = None) -> list[dict]:
@@ -512,7 +563,7 @@ def _comparison_rows(report: AdvisorReport, findings: PriceFindings | None = Non
                 "is_top_pick": carried and r.store == report.top_pick.store
                 and (r.product_name or "") == report.top_pick.product_name,
             })
-    # 최저 단가 표시는 Python이 계산한 숫자로만 정한다
+    # 최저 단가 표시는 Python이 계산한 숫자로만, 그리고 같은 단위(comparison_unit)끼리만 정한다.
     priced = [r for r in rows if r["unit_price"] is not None]
     if priced:
         low = min(r["unit_price"] for r in priced)
@@ -522,8 +573,22 @@ def _comparison_rows(report: AdvisorReport, findings: PriceFindings | None = Non
 
 
 def _unit_price(findings: PriceFindings | None, row: ComparisonRow) -> float | None:
+    """비교 기준 단위와 같은 후보의 단가만 돌려준다 (단위가 다르면 None → 최저 단가 비교에서 제외)."""
     c = _find_candidate(findings, row.store, row.product_name)
-    return c.unit_price if c is not None and c.product_name == row.product_name else None
+    if c is None or c.product_name != row.product_name or not c.comparable:
+        return None
+    return c.unit_price
+
+
+def _unit_caveat(findings: PriceFindings | None) -> str | None:
+    if findings is None:
+        return None
+    excluded = [c for c in findings.candidates if not c.comparable]
+    if not excluded:
+        return None
+    names = ", ".join(f"{c.store}({unit_base_label(c.unit)})" for c in excluded)
+    return (f"단가는 {unit_base_label(findings.comparison_unit)} 기준으로 비교했습니다. {names}는 단위가 달라 "
+            "최저 단가 비교에서 제외했습니다.")
 
 
 def build_chat_payload(session_id: str, run: AdvisorRun, logger: RunLogger) -> dict:
@@ -581,7 +646,7 @@ def build_chat_payload(session_id: str, run: AdvisorRun, logger: RunLogger) -> d
             "spec": rep.spec_analysis,
             "review": rep.review_analysis,
         },
-        "caveats": rep.caveats,
+        "caveats": rep.caveats + ([c] if (c := _unit_caveat(run.price_findings)) else []),
         "sources": sources,
         "reference_prices": [r.model_dump() for r in run.price_findings.reference_prices]
         if run.price_findings else [],

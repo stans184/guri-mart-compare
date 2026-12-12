@@ -43,6 +43,12 @@ cd frontend && npm install && npm run dev                   # 프론트엔드 (h
 
 설정·연결 상태는 화면 우측 상단 🔌 버튼(또는 `GET /api/config`)에서 확인합니다. 키 값은 어디에도 내려주지 않고 `configured: true/false`만 보여줍니다.
 
+### 휴대폰에서 쓰기 (배포)
+
+`npm run build` 결과(`frontend/dist`)가 있으면 FastAPI가 같은 주소에서 웹 앱도 서빙합니다. 운영은 **Lightsail + Tailscale**(내 기기에서만 HTTPS 접속)을 권장하며, `./deploy/deploy.sh <ssh 대상>` 한 번으로 배포됩니다. 자세한 절차는 [DEPLOY.md](DEPLOY.md)를 보세요.
+
+개발 중에는 Vite가 같은 와이파이에도 열리므로(`host: true`) 휴대폰에서 `http://<맥 IP>:5173`으로 바로 확인할 수 있습니다.
+
 ### 테스트
 
 ```bash
@@ -57,6 +63,7 @@ python backend/cli.py --seed "주방세제 추천해줘"   # 실제 API로 End-t
 | Method | Path | 설명 |
 |---|---|---|
 | POST | `/api/chat` | `{session_id, message(≤100자)}` → `needs_clarification`(확인 질문) 또는 `completed`(추천 리포트) |
+| GET | `/api/chat/{session_id}/result` | 마지막 분석 결과 재조회 (모바일 백그라운드 전환 등으로 응답 연결이 끊겼을 때) |
 | GET | `/api/chat/{session_id}/logs?since=N` | 실행 중인 분석의 근거 로그 (실시간 타임라인) |
 | DELETE | `/api/chat/{session_id}` | 세션 대화 초기화 |
 | GET | `/api/prices?category=` | 저장된 가격 레코드(출처 `source_type` 포함) + 추적 품목 |
@@ -94,6 +101,7 @@ python backend/cli.py --seed "주방세제 추천해줘"   # 실제 API로 End-t
 ```
 ├── .env.example · requirements.txt · pytest.ini · README.md
 ├── scripts/security_audit.py      # 푸시 전 보안 감사
+├── deploy/                        # deploy.sh(맥→서버), server_setup.sh, systemd 서비스 (DEPLOY.md)
 ├── backend/
 │   ├── api.py                     # FastAPI, CORS, 에러 처리, MCP lifespan
 │   ├── llm_config.py              # LLM_PROVIDER 스위치 (get_model / get_search_tool / get_system_config)

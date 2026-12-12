@@ -2,19 +2,25 @@
 
 실행 (프로젝트 루트에서):
     uvicorn api:app --reload --app-dir backend --port 8000
+
+frontend/dist(= `npm run build` 결과)가 있으면 같은 주소에서 웹 앱도 함께 서빙한다.
+운영(Lightsail 등)에서는 이 서버 하나만 띄우면 된다. 세션이 메모리에 있으므로 워커는 1개로 실행한다.
 """
 
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path as FsPath
 
 from agents.exceptions import MaxTurnsExceeded
 from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from openai import APIError, APITimeoutError, AuthenticationError, RateLimitError
 
 from security import install_log_redaction, redact_text
@@ -36,6 +42,7 @@ from schemas import (  # noqa: E402
     SESSION_ID_PATTERN,
     ChatRequest,
     ChatResponse,
+    ChatResultResponse,
     ConfigResponse,
     HealthResponse,
     LiveLogsResponse,
@@ -49,6 +56,7 @@ from tools.db_tools import list_tracked_categories_impl, normalize_category  # n
 from tools.mcp_connectors import start_mcp_connections, stop_mcp_connections  # noqa: E402
 
 log = logging.getLogger("smart_mart.api")
+PROJECT_ROOT = FsPath(__file__).resolve().parents[1]
 MAX_AGE_HOURS = 24
 DEFAULT_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -99,6 +107,9 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith("/assets/") and response.status_code == 200:
+        # Vite 빌드 산출물은 파일명에 해시가 붙어 있어 오래 캐시해도 된다
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
     return response
 
 
@@ -173,7 +184,12 @@ async def post_chat(req: ChatRequest) -> dict:
     except SessionBusyError:
         raise HTTPException(409, "이 세션에서 이전 분석이 아직 진행 중입니다.")
     except Exception as exc:  # noqa: BLE001 - 사용자에게 읽을 수 있는 오류로 바꿔 준다
-        raise _agent_error(exc) from exc
+        err = _agent_error(exc)
+        state = SESSIONS.get(req.session_id)
+        if state is not None and not state.busy:
+            # 연결이 끊긴 클라이언트가 /result로 실패 사유를 받아 갈 수 있게 남긴다
+            state.last_error, state.last_error_status = str(err.detail), err.status_code
+        raise err from exc
 
 
 SessionIdPath = Path(min_length=8, max_length=64, pattern=SESSION_ID_PATTERN)
@@ -192,6 +208,22 @@ def get_live_logs(session_id: str = SessionIdPath, since: int = Query(0, ge=0, l
         "total": since + len(events),
         "events": [e.to_dict() for e in events],
     }
+
+
+@app.get("/api/chat/{session_id}/result", response_model=ChatResultResponse, tags=["chat"])
+def get_chat_result(session_id: str = SessionIdPath) -> dict:
+    """마지막 분석의 결과. POST /api/chat 응답을 받기 전에 연결이 끊겼을 때(모바일 백그라운드 전환 등) 다시 받아 간다."""
+    state = SESSIONS.get(session_id)
+    base = {"session_id": session_id, "message": None, "result": None, "error": None, "error_status": None}
+    if state is None or state.last_message is None:
+        return {**base, "state": "none"}
+    base["message"] = state.last_message
+    if state.busy:
+        return {**base, "state": "running"}
+    if state.last_result is not None:
+        return {**base, "state": "completed", "result": state.last_result}
+    return {**base, "state": "failed", "error": state.last_error or "분석이 완료되지 않았습니다.",
+            "error_status": state.last_error_status}
 
 
 @app.delete("/api/chat/{session_id}", tags=["chat"])
@@ -274,3 +306,44 @@ def seed_prices() -> dict:
     """시연용 샘플 데이터(키친타월·주방세제·물티슈)를 넣는다. 일부는 일부러 24시간 이전 값."""
     inserted = seed_demo_data()
     return {"inserted": inserted, "categories": list_tracked_categories_impl(MAX_AGE_HOURS)}
+
+
+# ---------------------------------------------------------------------------
+# 웹 앱 (frontend/dist) 서빙 — 반드시 모든 /api 라우트 뒤에 등록한다
+# ---------------------------------------------------------------------------
+# 일부 서버 Python의 mimetypes 표에 없는 확장자 (iOS가 manifest를 제대로 읽도록)
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/svg+xml", ".svg")
+
+
+def mount_frontend(target: FastAPI, dist: FsPath) -> bool:
+    """빌드된 웹 앱을 서빙한다. dist/index.html이 없으면 아무것도 하지 않는다 (개발 중엔 Vite가 담당).
+
+    - /assets/* : 해시 파일명 정적 파일
+    - 그 밖의 경로: dist 안의 실제 파일(manifest, 아이콘 등)이면 그 파일, 아니면 index.html (SPA)
+    - /api/* 는 여기로 오지 않는다 (없는 API는 JSON 404)
+    """
+    dist = dist.resolve()
+    index = dist / "index.html"
+    if not index.is_file():
+        log.info("frontend/dist가 없어 웹 앱은 서빙하지 않습니다 (API만 실행).")
+        return False
+    if (dist / "assets").is_dir():
+        target.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @target.get("/{path:path}", include_in_schema=False)
+    def spa(path: str):
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(404, "Not Found")
+        if path:
+            candidate = (dist / path).resolve()
+            # 경로 조작(../)으로 dist 밖의 파일을 읽지 못하게 한다
+            if candidate.is_file() and candidate.is_relative_to(dist):
+                return FileResponse(candidate, headers={"Cache-Control": "public, max-age=3600"})
+        # index.html은 배포 즉시 새 버전이 보이도록 캐시하지 않는다
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+
+    return True
+
+
+mount_frontend(app, FsPath(os.getenv("FRONTEND_DIST") or PROJECT_ROOT / "frontend" / "dist"))

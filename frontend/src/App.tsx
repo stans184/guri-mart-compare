@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { api, ApiError } from "./api/client";
-import type { AgentLog, ConfigResponse, PricesResponse, RefreshResponse } from "./types/api";
+import type { AgentLog, ChatResponse, ConfigResponse, PricesResponse, RefreshResponse } from "./types/api";
 import { newSessionId } from "./lib/format";
 import ChatMessage, { type ThreadItem } from "./components/ChatMessage";
 import PriceDbView from "./components/PriceDbView";
@@ -27,6 +27,49 @@ const WELCOME_PROMPTS = [
 const MAX_QUERY_LENGTH = 100;
 
 type Toast = { id: number; kind: "ok" | "error"; text: string };
+
+/** 응답 연결이 끊긴 뒤 서버의 분석 결과를 기다리는 최대 시간 (서버 분석 상한 420초 + 여유) */
+const RECOVER_TIMEOUT_MS = 8 * 60 * 1000;
+const RECOVER_POLL_MS = 2000;
+const RECOVERABLE_STATUS = new Set([0, 409, 502, 504, 524]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** 화면이 다시 보일 때까지 기다린다 (iOS는 백그라운드에서 타이머·네트워크를 멈춘다) */
+function whenVisible(): Promise<void> {
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise((resolve) => {
+    const on = () => {
+      if (document.visibilityState === "visible") {
+        document.removeEventListener("visibilitychange", on);
+        resolve();
+      }
+    };
+    document.addEventListener("visibilitychange", on);
+  });
+}
+
+/**
+ * POST /api/chat 응답을 받기 전에 연결이 끊긴 경우(모바일 백그라운드 전환·화면 꺼짐 등),
+ * 서버는 분석을 계속하므로 끝날 때까지 기다렸다가 결과를 받아 온다.
+ * 이 메시지의 결과를 찾지 못하면 null.
+ */
+async function recoverChatResult(sessionId: string, message: string): Promise<ChatResponse | null> {
+  const deadline = Date.now() + RECOVER_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await whenVisible();
+    try {
+      const r = await api.chatResult(sessionId);
+      if (r.message !== message || r.state === "none") return null;
+      if (r.state === "completed" && r.result) return r.result;
+      if (r.state === "failed") throw new ApiError(r.error_status ?? 500, r.error ?? "분석에 실패했습니다.");
+    } catch (e) {
+      if (e instanceof ApiError && e.status !== 0) throw e;
+      /* 네트워크가 아직 돌아오지 않음 → 다시 시도 */
+    }
+    await sleep(RECOVER_POLL_MS);
+  }
+  return null;
+}
 
 let idSeq = 0;
 const nextId = () => `m${Date.now()}-${idSeq++}`;
@@ -161,14 +204,32 @@ export default function App() {
         }
       }, 1000);
 
-      try {
-        const response = await api.chat({ session_id: sessionId, message: text });
+      const showResponse = (response: ChatResponse) => {
         setThread((t) => t.map((it) => (it.id === pendingId ? { id: pendingId, role: "assistant", response } : it)));
         if (response.status === "completed") void loadPrices();
-      } catch (e) {
+      };
+      const showError = (e: unknown) =>
         setThread((t) =>
           t.map((it) => (it.id === pendingId ? { id: pendingId, role: "error", text: errText(e), retryText: text } : it)),
         );
+
+      try {
+        showResponse(await api.chat({ session_id: sessionId, message: text }));
+      } catch (e) {
+        // 서버는 분석을 계속하므로, 응답만 못 받은 경우엔 끝날 때까지 기다렸다가 결과를 다시 받아 온다.
+        //   0 = 응답 전에 연결이 끊김(모바일 백그라운드 전환 등), 409 = 같은 질문의 이전 분석이 아직 진행 중,
+        //   502/504/524 = 앞단 프록시(Cloudflare 등)의 응답 대기 시간 초과. 서버 쪽 실패라면 /result가 그 사유를 준다.
+        if (e instanceof ApiError && RECOVERABLE_STATUS.has(e.status)) {
+          try {
+            const recovered = await recoverChatResult(sessionId, text);
+            if (recovered) showResponse(recovered);
+            else showError(e);
+          } catch (e2) {
+            showError(e2);
+          }
+        } else {
+          showError(e);
+        }
       } finally {
         window.clearInterval(timer);
         setSending(false);
@@ -212,8 +273,8 @@ export default function App() {
         }}
       />
 
-      <main ref={scrollRef} className="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="safe-x mx-auto w-full max-w-6xl px-3 py-4 sm:px-6 sm:py-6">
+      <main ref={scrollRef} className="safe-x scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto w-full max-w-6xl px-3 py-4 sm:px-6 sm:py-6">
           {tab === "db" ? (
             <PriceDbView
               prices={prices}

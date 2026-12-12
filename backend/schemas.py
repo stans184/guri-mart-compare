@@ -103,6 +103,16 @@ class ChatResponse(BaseModel):
     elapsed_seconds: float = 0
 
 
+class ChatResultResponse(BaseModel):
+    """마지막 분석 결과 재조회 (모바일에서 응답 연결이 끊긴 경우 복구용)."""
+    session_id: str
+    state: Literal["none", "running", "completed", "failed"]
+    message: str | None = None
+    result: ChatResponse | None = None
+    error: str | None = None
+    error_status: int | None = None
+
+
 class LiveLogsResponse(BaseModel):
     session_id: str
     running: bool

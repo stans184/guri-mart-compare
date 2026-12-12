@@ -2,6 +2,7 @@ import type {
   ConfigResponse,
   ChatRequest,
   ChatResponse,
+  ChatResultResponse,
   HealthResponse,
   LiveLogsResponse,
   PricesResponse,
@@ -25,7 +26,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     });
   } catch {
-    throw new ApiError(0, "백엔드 서버에 연결할 수 없습니다. FastAPI(localhost:8000)가 실행 중인지 확인하세요.");
+    throw new ApiError(0, "백엔드 서버에 연결할 수 없습니다. 네트워크 연결이나 서버 상태를 확인하세요.");
   }
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
@@ -54,6 +55,9 @@ export const api = {
 
   chat: (body: ChatRequest) =>
     request<ChatResponse>("/api/chat", { method: "POST", body: JSON.stringify(body) }),
+
+  chatResult: (sessionId: string) =>
+    request<ChatResultResponse>(`/api/chat/${encodeURIComponent(sessionId)}/result`),
 
   chatLogs: (sessionId: string, since: number) =>
     request<LiveLogsResponse>(`/api/chat/${encodeURIComponent(sessionId)}/logs?since=${since}`),

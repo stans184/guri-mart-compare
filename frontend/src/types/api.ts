@@ -99,6 +99,16 @@ export interface ChatResponse {
   elapsed_seconds: number;
 }
 
+/** GET /api/chat/{id}/result — 응답 연결이 끊겼을 때 마지막 분석 결과를 다시 받는다 */
+export interface ChatResultResponse {
+  session_id: string;
+  state: "none" | "running" | "completed" | "failed";
+  message: string | null;
+  result: ChatResponse | null;
+  error: string | null;
+  error_status: number | null;
+}
+
 export interface LiveLogsResponse {
   session_id: string;
   running: boolean;

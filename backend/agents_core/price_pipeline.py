@@ -12,6 +12,7 @@ LLM은 '어떤 상품을 후보로 쓸지'(구매처, 상품명)만 고른다. �
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import Any, Literal
 
 from agents import Agent, Runner
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field
 from agents_core.context import AgentRunContext
 from agents_core.run_logger import RunLogger
 from db.database import parse_ts
-from tools.calc_tools import compute_unit_price
+from tools.calc_tools import STANDARD_BASE_SIZE, compute_unit_price
 from tools.db_tools import TARGET_STORES, get_cached_prices_impl, normalize_store
 
 NOT_CARRIED = "해당 구매처 취급 정보 없음"
@@ -59,8 +60,10 @@ class PriceCandidate(BaseModel):
     shipping_fee: int
     total_price: int
     quantity_text: str
+    unit: str = Field(default="", description="단가 기준 단위 (ml/g/매/롤/개)")
     unit_price: float
     unit_price_label: str
+    comparable: bool = Field(default=True, description="비교 기준 단위(comparison_unit)와 같아 단가를 비교할 수 있는지")
     maker: str | None
     source_url: str | None
     updated_at: str
@@ -88,6 +91,24 @@ class PriceFindings(BaseModel):
     unavailable_stores: list[UnavailableStore]
     notes: str
     reference_prices: list[ReferencePrice] = []
+    comparison_unit: str | None = Field(default=None, description="단가 비교 기준 단위. 다른 단위 후보는 순위에서 제외")
+
+
+def unit_base_label(unit: str | None) -> str:
+    """'매' → '100매당', '롤' → '1롤당' (calc_tools의 단위별 기준 묶음과 같게)."""
+    if not unit:
+        return "같은 단위당"
+    base = STANDARD_BASE_SIZE.get(unit, 1.0)
+    return f"{int(base) if float(base).is_integer() else base}{unit}당"
+
+
+def pick_comparison_unit(units: list[str]) -> str | None:
+    """가장 많은 후보가 쓰는 단위를 비교 기준으로 삼는다 (동률이면 먼저 나온 단위)."""
+    if not units:
+        return None
+    counts = Counter(units)
+    best = max(counts.values())
+    return next(u for u in units if counts[u] == best)
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +210,8 @@ def finalize(selection: PriceSelection, ctx: AgentRunContext, run_results: list[
         return PriceCandidate(
             store=rec["store"], product_name=rec["product_name"], price=rec["price"],
             shipping_fee=rec["shipping_fee"] or 0, total_price=calc["total_price"],
-            quantity_text=_quantity_text(rec["quantity"], rec["unit"]), unit_price=calc["unit_price"],
+            quantity_text=_quantity_text(rec["quantity"], rec["unit"]), unit=calc["unit"],
+            unit_price=calc["unit_price"],
             unit_price_label=calc["unit_price_label"], maker=rec["maker"], source_url=rec["source_url"],
             updated_at=rec["updated_at"], data_origin=origin(rec),
             source_type=rec.get("source_type") or "web_search", selection_reason=reason,
@@ -207,14 +229,29 @@ def finalize(selection: PriceSelection, ctx: AgentRunContext, run_results: list[
         chosen.setdefault(store, []).append(to_candidate(rec, sel.reason))
 
     # 에이전트가 언급하지 않았지만 DB에 레코드가 있는 구매처는 단위가격이 가장 낮은 상품으로 채운다.
+    # 단위가 다르면 단가를 비교할 수 없으므로, 고른 후보와 같은 단위의 상품을 우선한다.
+    picked_unit = pick_comparison_unit([c.unit for cs in chosen.values() for c in cs])
     for store in TARGET_STORES:
         if store in chosen or store in unavailable:
             continue
         store_recs = [r for r in records if r["store"] == store]
+        same_unit = [r for r in store_recs if picked_unit and r["unit"] == picked_unit]
         if store_recs:
-            chosen[store] = [to_candidate(store_recs[0], "DB에 저장된 해당 구매처 최저 단위가격 상품")]
+            chosen[store] = [to_candidate((same_unit or store_recs)[0], "DB에 저장된 해당 구매처 최저 단위가격 상품")]
 
-    candidates = sorted((c for cs in chosen.values() for c in cs), key=lambda c: c.unit_price)
+    # 단가 순위는 같은 단위끼리만 의미가 있다 (100매당 vs 1롤당 비교 금지).
+    all_candidates = [c for cs in chosen.values() for c in cs]
+    comparison_unit = pick_comparison_unit([c.unit for c in all_candidates])
+    for c in all_candidates:
+        c.comparable = c.unit == comparison_unit
+    candidates = sorted(all_candidates, key=lambda c: (not c.comparable, c.unit_price))
+    notes = selection.notes
+    excluded = [c for c in candidates if not c.comparable]
+    if excluded:
+        names = ", ".join(f"{c.store}({unit_base_label(c.unit)})" for c in excluded)
+        notes = (notes + " " if notes else "") + (
+            f"[서버] 단가 비교 기준은 {unit_base_label(comparison_unit)}입니다. "
+            f"{names}는 단위가 달라 단가 순위에서 제외했습니다.")
     for store in TARGET_STORES:
         if store not in chosen:
             unavailable.setdefault(store, NOT_CARRIED)
@@ -236,8 +273,9 @@ def finalize(selection: PriceSelection, ctx: AgentRunContext, run_results: list[
         category=db["category"], data_status=status, refresh_reason=reason,
         web_searches=sum(count_web_searches(r) for r in run_results),
         records_saved=sum(count_saved_records(r) for r in run_results),
-        candidates=candidates, unavailable_stores=unavailable_list, notes=selection.notes,
+        candidates=candidates, unavailable_stores=unavailable_list, notes=notes,
         reference_prices=[ReferencePrice(**r) for r in (ctx.reference_prices or [])][:12],
+        comparison_unit=comparison_unit,
     )
 
 

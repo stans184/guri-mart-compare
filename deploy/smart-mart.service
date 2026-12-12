@@ -1,0 +1,27 @@
+# systemd 서비스 템플릿. server_setup.sh가 __APP_USER__ / __APP_DIR__를 채워
+# /etc/systemd/system/smart-mart.service 로 설치한다. 직접 수정하지 말고 이 파일을 고친 뒤 다시 배포할 것.
+[Unit]
+Description=Smart Mart Advisor (FastAPI + web app)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+WorkingDirectory=__APP_DIR__
+# 127.0.0.1에만 연다: 외부(공인 IP)에서는 직접 접속할 수 없고, Tailscale serve가 HTTPS로 중계한다.
+# 세션이 메모리에 있으므로 워커는 반드시 1개.
+ExecStart=__APP_DIR__/.venv/bin/uvicorn api:app --app-dir backend --host 127.0.0.1 --port 8000 --workers 1
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+# 분석 중 재시작될 때 진행 중인 요청을 정리할 시간
+TimeoutStopSec=20
+
+# 기본 하드닝
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

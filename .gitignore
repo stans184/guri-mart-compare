@@ -4,6 +4,13 @@
 !.env.example
 *.pem
 *.key
+*.ppk
+id_rsa*
+id_ed25519*
+.ssh/
+# 배포용 개인 설정 (서버 주소·접속 정보 등을 따로 적어 둘 때)
+deploy/*.local
+deploy/.env*
 
 # ---- 로컬 데이터베이스 (가격 캐시·API 호출 기록) ----
 *.db
@@ -19,6 +26,10 @@ data/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 .venv/
 venv/
 env/
@@ -33,6 +44,10 @@ dist/
 *.log
 logs/
 npm-debug.log*
+
+# ---- Claude Code 등 로컬 도구 설정 (개인 경로·권한 정보가 들어갈 수 있음) ----
+.claude/
+CLAUDE.local.md
 
 # ---- OS / IDE ----
 .DS_Store

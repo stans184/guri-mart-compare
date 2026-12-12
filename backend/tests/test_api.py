@@ -63,7 +63,10 @@ def _fake_runner(calls: list):
                                    clarification_options=[], report=_report())
         history = list(history) + [{"role": "user", "content": message},
                                    {"role": "assistant", "content": "..."}]
-        return AdvisorRun(response=resp, history=history, sources=[], total_tokens=123)
+        # 리포트 숫자는 확정된 가격 결과로만 나가므로, 리포트와 같은 후보를 담은 PriceFindings를 함께 준다
+        findings = None if resp.report is None else _findings([
+            _cand("이마트", "타월 A", 5980, unit_price=664.44), _cand("쿠팡", "타월 B", 15900, unit_price=883.33)])
+        return AdvisorRun(response=resp, history=history, sources=[], total_tokens=123, price_findings=findings)
 
     return fake_run_advisor
 
@@ -185,6 +188,103 @@ def test_report_numbers_are_overwritten_by_price_findings(client, monkeypatch):
     # 가격 결과에 없는 쿠팡 행의 LLM 숫자는 버려진다
     coupang = next(c for c in r["comparisons"] if c["store"] == "쿠팡")
     assert coupang["price"] is None and coupang["available"] is False
+
+
+def _cand(store, name, price, unit="매", unit_price=None, comparable=True):
+    from agents_core.price_pipeline import PriceCandidate
+
+    up = unit_price if unit_price is not None else float(price) / 10
+    base = "100" if unit in ("ml", "g", "매") else "1"
+    return PriceCandidate(
+        store=store, product_name=name, price=price, shipping_fee=0, total_price=price,
+        quantity_text="총 1000" + unit, unit=unit, unit_price=up, unit_price_label=f"{base}{unit}당 {up:,.2f}원",
+        maker=None, source_url=None, updated_at="2026-12-09 00:00:00", data_origin="web_refreshed",
+        selection_reason="t", comparable=comparable)
+
+
+def _findings(cands, unit="매"):
+    from agents_core.price_pipeline import PriceFindings
+
+    return PriceFindings(category="키친타월", data_status="refreshed", refresh_reason="t", web_searches=1,
+                         records_saved=len(cands), notes="", candidates=cands, unavailable_stores=[],
+                         comparison_unit=unit)
+
+
+def _run_with(monkeypatch, client, rep, findings, sid):
+    async def fake(history, message, clarification_asked, logger, model=None):
+        return AdvisorRun(response=AdvisorResponse(response_type="report", clarification_question=None,
+                                                   clarification_options=[], report=rep),
+                          history=[], price_findings=findings)
+
+    monkeypatch.setattr(orch, "run_advisor", fake)
+    r = client.post("/api/chat", json={"session_id": sid, "message": "키친타월 대용량"})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_unmatched_product_name_never_leaks_llm_numbers(client, monkeypatch):
+    """같은 구매처에 후보가 여럿인데 LLM이 상품명을 다르게 적어도, LLM의 가격은 나가지 않는다."""
+    findings = _findings([_cand("이마트", "노브랜드 키친타월 150매 x 6롤", 6000),
+                          _cand("이마트", "코디 키친타월 120매 x 8롤", 7000),
+                          _cand("쿠팡", "타월 B", 15000)])
+    rep = _report()
+    rep.comparison[0].product_name = "키친타월 대용량 (이마트)"   # 어느 후보와도 맞지 않음
+    rep.comparison[0].price = rep.comparison[0].total_price = 1   # LLM이 지어낸 숫자
+    rep.top_pick.product_name = "키친타월 대용량 (이마트)"
+    rep.top_pick.total_price = 1
+    r = _run_with(monkeypatch, client, rep, findings, "session-unmatched")
+    emart = [c for c in r["comparisons"] if c["store"] == "이마트"]
+    assert emart and all(c["price"] in (6000, 7000) for c in emart)
+    assert all(c["total_price"] != 1 for c in r["comparisons"])
+    # 추천은 같은 구매처의 확정 행을 따라간다
+    assert r["recommendation"]["total_price"] in (6000, 7000)
+    assert r["recommendation"]["product_name"] == emart[0]["product_name"]
+
+
+def test_no_price_findings_clears_all_llm_numbers(client, monkeypatch):
+    r = _run_with(monkeypatch, client, _report(), None, "session-nofindings")
+    assert all(c["price"] is None and c["total_price"] is None for c in r["comparisons"])
+    assert r["recommendation"]["total_price"] is None
+    assert r["recommendation"]["unit_price_text"] is None
+
+
+def test_lowest_unit_price_compares_same_unit_only(client, monkeypatch):
+    """1롤당 가격(숫자가 작아 보여도)은 100매당 가격과 비교하지 않는다."""
+    findings = _findings([_cand("이마트", "타월 A", 5980, unit="매", unit_price=664.44),
+                          _cand("쿠팡", "타월 B", 15900, unit="매", unit_price=883.33),
+                          _cand("다이소", "타월 롤", 1000, unit="롤", unit_price=250.0, comparable=False)])
+    r = _run_with(monkeypatch, client, _report(), findings, "session-units")
+    by_store = {c["store"]: c for c in r["comparisons"]}
+    assert by_store["이마트"]["is_lowest_unit_price"] is True
+    assert by_store["다이소"]["is_lowest_unit_price"] is False
+    assert by_store["다이소"]["unit_price"] is None and by_store["다이소"]["price"] == 1000
+    assert any("단위가 달라" in c for c in r["caveats"])
+
+
+def test_chat_result_endpoint_recovers_last_result(client, monkeypatch):
+    """모바일에서 응답 연결이 끊겨도 마지막 결과를 다시 받을 수 있다."""
+    monkeypatch.setattr(orch, "run_advisor", _fake_runner([]))
+    assert client.get("/api/chat/session-result/result").json()["state"] == "none"
+    sent = client.post("/api/chat", json={"session_id": "session-result", "message": "키친타월 대용량"}).json()
+    r = client.get("/api/chat/session-result/result").json()
+    assert r["state"] == "completed" and r["message"] == "키친타월 대용량"
+    assert r["result"]["recommendation"] == sent["recommendation"]
+
+
+def test_chat_result_endpoint_reports_running_and_failure(client, monkeypatch):
+    state = orch.SESSIONS.acquire("session-result-run")
+    state.last_message = "물티슈"
+    assert client.get("/api/chat/session-result-run/result").json()["state"] == "running"
+    orch.SESSIONS.release(state)
+
+    async def boom(history, message, clarification_asked, logger, model=None):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(orch, "run_advisor", boom)
+    assert client.post("/api/chat", json={"session_id": "session-result-fail", "message": "키친타월"}).status_code == 500
+    r = client.get("/api/chat/session-result-fail/result").json()
+    assert r["state"] == "failed" and r["error_status"] == 500
+    assert "secret detail" not in r["error"]
 
 
 def test_chat_timeout_returns_504_and_releases_session(client, monkeypatch):

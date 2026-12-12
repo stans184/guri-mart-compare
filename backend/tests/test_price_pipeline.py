@@ -111,3 +111,26 @@ def test_finalize_no_data():
     f = finalize(_sel("섬유유연제", []), AgentRunContext(), [EMPTY_RUN], None)
     assert f.data_status == "no_data" and f.candidates == []
     assert len(f.unavailable_stores) == 4
+
+
+def test_finalize_ranks_only_same_unit_candidates():
+    """단위가 다른 후보(1롤당)는 100매당 후보와 단가 순위를 매기지 않는다."""
+    init_db()
+    url = {"쿠팡": "https://www.coupang.com/vp/products/1", "다이소": "https://www.daisomall.co.kr/pd/pdr/SCR_PDR_0001?pdNo=2",
+           "이마트": "https://emart.ssg.com/item/itemView.ssg?itemId=3"}
+    assert upsert_price_record_impl("키친타월", "쿠팡", "키친타월 150매 x 12롤", 15900, 150, "매", pack_count=12,
+                                    source_url=url["쿠팡"])["ok"]
+    assert upsert_price_record_impl("키친타월", "이마트", "키친타월 150매 x 6롤", 5980, 150, "매", pack_count=6,
+                                    source_url=url["이마트"])["ok"]
+    # 롤 단위로 저장된 다이소 상품: 1롤당 750원 → 숫자로는 100매당 가격보다 '싸 보인다'
+    assert upsert_price_record_impl("키친타월", "다이소", "키친타월 4롤", 3000, 1, "롤", pack_count=4,
+                                    source_url=url["다이소"])["ok"]
+    sel = _sel("키친타월", [("쿠팡", "키친타월 150매 x 12롤"), ("이마트", "키친타월 150매 x 6롤"),
+                          ("다이소", "키친타월 4롤")])
+    f = finalize(sel, AgentRunContext(run_started_at=to_ts(utc_now() - timedelta(minutes=1))), [EMPTY_RUN], None)
+    assert f.comparison_unit == "매"
+    assert [c.store for c in f.candidates][-1] == "다이소"
+    daiso = next(c for c in f.candidates if c.store == "다이소")
+    assert daiso.comparable is False and daiso.unit == "롤"
+    assert all(c.comparable for c in f.candidates if c.store != "다이소")
+    assert "단위가 달라" in f.notes

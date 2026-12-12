@@ -49,8 +49,8 @@ interface HeaderProps {
 export function AppHeader({ config, tab, onTab, onOpenSources }: HeaderProps) {
   const [on, total] = activeSourceCount(config);
   return (
-    <header className="safe-top z-20 shrink-0 border-b-2 border-ink bg-paper/95 backdrop-blur">
-      <div className="safe-x mx-auto flex h-14 max-w-6xl items-center gap-2 px-3 sm:px-6">
+    <header className="safe-top safe-x z-20 shrink-0 border-b-2 border-ink bg-paper/95 backdrop-blur">
+      <div className="mx-auto flex h-14 max-w-6xl items-center gap-2 px-3 sm:px-6">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center border-2 border-ink bg-tag shadow-tag-sm">
           <ShoppingBasket className="h-4 w-4" strokeWidth={2.4} />
         </div>
